@@ -5,7 +5,7 @@
  * (superuser admission, bearer auth, quota 429) lives in
  * @papercusp/agent-mcp's http-projection.test.ts, which supplies the host policies.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   registerProjectedTool,
   _resetProjectionRegistryForTests,
@@ -43,6 +43,31 @@ const EXTRAS = (over: Partial<HttpToolHostExtras> = {}): HttpToolHostExtras => (
 afterEach(() => _resetProjectionRegistryForTests());
 
 describe('handleHttpToolRequest (standalone — no host policies)', () => {
+  it('threads execution metadata outside unchanged business arguments and preserves host deadlines', async () => {
+    const seen = vi.fn();
+    const deadline = Date.now() + 15000;
+    registerProjectedTool(makeTool({ fn: async (input, ctx) => {
+      seen(input, ctx.toolExecution, ctx.executionDeadlineAtMs, ctx.transportResponseDeadlineAtMs);
+      return { content: [{ type: 'text', text: 'ok' }] };
+    } }));
+    const result = await handleHttpToolRequest(REQ({ headers: {
+      'x-papercusp-execution': JSON.stringify({ mode: 'sync', responseWindowMs: 1000 }),
+    }, executionDeadlineAtMs: deadline, transportResponseDeadlineAtMs: null }), EXTRAS());
+    expect(result.status).toBe(200);
+    expect(seen).toHaveBeenCalledWith({ x: 1 }, { mode: 'sync', responseWindowMs: 1000 }, deadline, null);
+  });
+  it.each([
+    { mode: 'async' }, { mode: 'bogus' }, { mode: 'sync', responseWindowMs: 0 },
+    { mode: 'sync', responseWindowMs: 60001 }, { executionDeadlineAtMs: Date.now() + 999999 },
+  ])('refuses invalid or unsupported execution metadata before admission: %j', async request => {
+    const handler = vi.fn(async () => ({ content: [] }));
+    registerProjectedTool(makeTool({ fn: handler }));
+    const result = await handleHttpToolRequest(REQ({ headers: {
+      'x-papercusp-execution': JSON.stringify(request),
+    } }), EXTRAS());
+    expect(result.status).toBe(400);
+    expect(handler).not.toHaveBeenCalled();
+  });
   it('passes only a host-owned idempotency key into the tool context', async () => {
     const keys: unknown[] = [];
     registerProjectedTool(makeTool({ fn: async (_input, ctx) => {

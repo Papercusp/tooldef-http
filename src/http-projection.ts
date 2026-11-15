@@ -29,6 +29,7 @@
 import type { SseSink } from '@papercusp/sse';
 import {
   dispatchProjectedTool,
+  parseToolExecutionRequest,
   type AgentRole,
   type DispatchProjectedDeps,
   type DispatchProjectedResult,
@@ -142,6 +143,10 @@ export interface HttpToolRequest {
   body: unknown;
   /** Host-supplied logical write key; never derived from an inbound header. */
   idempotencyKey?: string;
+  /** Original host deadlines, preserved when an authenticated request is relayed. */
+  executionDeadlineAtMs?: number | null;
+  transportResponseDeadlineAtMs?: number | null;
+  signal?: AbortSignal;
 }
 
 export interface HttpToolResponse {
@@ -247,6 +252,7 @@ async function resolveToolAndContext(
   | { ok: true; tool: ProjectedTool; ctx: UnifiedToolContext }
   | { ok: false; status: number; body: HttpToolResponse['body'] }
 > {
+  const startedAtMs = Date.now();
   const tool = lookupByHttpPath(req.pathname);
   if (!tool) {
     return {
@@ -262,6 +268,15 @@ async function resolveToolAndContext(
       status: 405,
       body: { error: { code: 'method_not_allowed', message: `Tool "${req.pathname}" does not accept ${req.method}` } },
     };
+  }
+  let toolExecution: UnifiedToolContext['toolExecution'];
+  try {
+    const raw = req.headers['x-papercusp-execution'];
+    toolExecution = parseToolExecutionRequest(raw === undefined ? undefined : JSON.parse(raw));
+  } catch (error) {
+    return { ok: false, status: 400, body: { error: {
+      code: 'invalid_input', message: error instanceof Error ? error.message : String(error),
+    } } };
   }
   // Superuser path: if `?superuser=1` is set, the host's validator MUST
   // accept it. If not, reject with 401 — never fall through to anonymous
@@ -352,13 +367,17 @@ async function resolveToolAndContext(
       const fullCtx: UnifiedToolContext = { ...spawnCtx, log: () => {}, signal: abort.signal, progress: () => {}, emit: noopEmit };
       extras.log?.(msg, fullCtx);
     },
-    signal: abort.signal,
+    signal: req.signal ?? abort.signal,
     progress: (pct, msg) => {
       const fullCtx: UnifiedToolContext = { ...spawnCtx, log: () => {}, signal: abort.signal, progress: () => {}, emit: noopEmit };
       extras.progress?.(pct, msg, fullCtx);
     },
     emit: noopEmit,
     transport: 'http',
+    toolExecution,
+    executionDeadlineAtMs: Math.min(startedAtMs + (tool.timeoutSec ?? 60) * 1000,
+      req.executionDeadlineAtMs ?? Infinity),
+    transportResponseDeadlineAtMs: req.transportResponseDeadlineAtMs,
     ...(req.idempotencyKey ? { idempotencyKey: req.idempotencyKey } : {}),
     // Result-format negotiation (P-008): explicit `?format=` wins over the
     // `Accept` MIME type. Parsed by the result serializer; unrecognized values
@@ -405,6 +424,9 @@ function statusForErrorCode(code: string | undefined): number {
     case 'precondition_failed': return 412;
     case 'quota_exceeded': return 429;
     case 'invalid_input': return 400;
+    case 'unsupported_execution_mode': return 400;
+    case 'execution_budget_exceeded': return 400;
+    case 'request_expired': return 408;
     case 'timeout': return 504;
     case 'unknown_tool': return 404;
     case 'method_not_allowed': return 405;
