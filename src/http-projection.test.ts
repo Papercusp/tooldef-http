@@ -14,6 +14,7 @@ import {
 } from '@papercusp/tooldef';
 import {
   handleHttpToolRequest,
+  handleHttpToolRequestStreaming,
   type HttpToolRequest,
   type HttpToolHostExtras,
   type ToolScope,
@@ -40,9 +41,50 @@ const REQ = (over: Partial<HttpToolRequest> = {}): HttpToolRequest => ({
 
 const EXTRAS = (over: Partial<HttpToolHostExtras> = {}): HttpToolHostExtras => ({ deps: {}, ...over });
 
+function recordingSink() {
+  return { event: vi.fn(), eventRaw: vi.fn(), close: vi.fn(), comment: vi.fn(),
+    heartbeat: vi.fn(), done: vi.fn(), onClose: vi.fn(), closed: false };
+}
+
 afterEach(() => _resetProjectionRegistryForTests());
 
 describe('handleHttpToolRequest (standalone — no host policies)', () => {
+  it('preserves a handler error flag and the original blocks in JSON', async () => {
+    const content = [{ type: 'text' as const, text: 'raw diagnostic' }];
+    registerProjectedTool(makeTool({ fn: async () => ({ content, isError: true }) }));
+    const response = await handleHttpToolRequest(REQ(), EXTRAS());
+    expect(response).toMatchObject({ status: 200, body: { content, isError: true } });
+  });
+
+  it.each([true, false])('derives streaming guidance from the terminal content (visible=%s)', async visible => {
+    const payload = { ok: false, errorCode: 'invoice_missing', message: 'Invoice 82 is missing its ledger entry' };
+    const content = [{ type: 'text' as const, text: visible ? JSON.stringify(payload) : '1 failure' }];
+    const metadata = { entries: [{ id: 'EI-82' }] };
+    registerProjectedTool(makeTool({ fn: async () => ({ content, structuredContent: payload, isError: true }) }));
+    const sink = recordingSink();
+    const observed = vi.fn();
+    const finalizeResponse: NonNullable<HttpToolHostExtras['deps']['finalizeResponse']> = async ({ result }) => {
+      observed(result.result);
+      const first = result.result?.content[0];
+      return first?.type === 'text' && first.text === JSON.stringify(payload) ? { visibleNotice: 'Already tracked', metadata } : null;
+    };
+    await handleHttpToolRequestStreaming(REQ(), EXTRAS({ deps: { finalizeResponse } }), sink);
+    expect(observed).toHaveBeenCalledExactlyOnceWith({ content });
+    expect(sink.event).toHaveBeenCalledWith('done', visible
+      ? [...content, { type: 'text', text: 'Already tracked', _meta: { knownIssueContext: metadata } }] : content);
+    expect(sink.close).toHaveBeenCalledOnce();
+  });
+
+  it('preserves raw string errors without looking up a hidden diagnostic code', async () => {
+    registerProjectedTool(makeTool({ eventWireKinds: { error: 'string' }, fn: async () => { throw new Error('invoice posting failed'); } }));
+    const sink = recordingSink();
+    const finalizeResponse = vi.fn();
+    await handleHttpToolRequestStreaming(REQ(), EXTRAS({ deps: { finalizeResponse } }), sink);
+    expect(sink.eventRaw).toHaveBeenCalledWith('error', 'invoice posting failed');
+    expect(sink.event).not.toHaveBeenCalled();
+    expect(finalizeResponse).not.toHaveBeenCalled();
+  });
+
   it('threads execution metadata outside unchanged business arguments and preserves host deadlines', async () => {
     const seen = vi.fn();
     const deadline = Date.now() + 15000;

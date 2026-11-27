@@ -446,11 +446,12 @@ function dispatchScoped(
   req: HttpToolRequest,
   extras: HttpToolHostExtras,
   resolved: { tool: ProjectedTool; ctx: UnifiedToolContext },
+  deps = extras.deps,
 ): Promise<DispatchProjectedResult> {
   const toolName = resolved.tool.expose.mcp?.name ?? req.pathname;
   const run = (tx: UnifiedToolContext['tx']): Promise<DispatchProjectedResult> => {
     resolved.ctx.tx = tx;
-    return dispatchProjectedTool(resolved.tool, toolName, req.body, resolved.ctx, extras.deps);
+    return dispatchProjectedTool(resolved.tool, toolName, req.body, resolved.ctx, deps);
   };
   if (!extras.runScoped) return run(resolved.ctx.tx);
   const scope: ToolScope = {
@@ -478,6 +479,7 @@ export async function handleHttpToolRequest(
   // alongside content so HTTP consumers can read the negotiated format + cursor.
   const meta = r.result?._meta;
   const body: Record<string, unknown> = { content: r.result?.content ?? [] };
+  if (r.result?.isError) body.isError = true;
   if (meta && Object.keys(meta).length > 0) body._meta = meta;
   if (r.result?.structuredContent !== undefined) body.structuredContent = r.result.structuredContent;
   return { status: 200, body };
@@ -573,7 +575,27 @@ export async function handleHttpToolRequestStreaming(
     });
   };
 
-  const r = await dispatchScoped(req, extras, resolved);
+  const addedContent: Array<{ type: 'text'; text: string; _meta: { knownIssueContext: Record<string, unknown> } }> = [];
+  const finalize = extras.deps.finalizeResponse;
+  const streamDeps: DispatchProjectedDeps = !finalize ? extras.deps : {
+    ...extras.deps,
+    async finalizeResponse(request) {
+      // Batch-v1 includes the complete child envelope in its terminal JSON.
+      if (request.batchItemId !== undefined) return finalize(request);
+      if (!request.result.ok) {
+        // A string-error stream transmits only the message, with no diagnostic code.
+        return resolved.tool.eventWireKinds?.error === 'string' ? null : finalize(request);
+      }
+      const result = request.result.result;
+      if (!result) return null;
+      // The done event contains only the content array. Evaluate exactly those
+      // blocks and put both representations on one additional MCP text block.
+      const notice = await finalize({ ...request, result: { ok: true, result: { content: result.content } } });
+      if (notice) addedContent.push({ type: 'text', text: notice.visibleNotice, _meta: { knownIssueContext: notice.metadata } });
+      return null;
+    },
+  };
+  const r = await dispatchScoped(req, extras, resolved, streamDeps);
   if (!r.ok) {
     // Dispatch failure: auto-error. Honor the tool's schema-inferred
     // wire kind for `error` — if the tool declared `error: z.string()`,
@@ -590,7 +612,7 @@ export async function handleHttpToolRequestStreaming(
     // content array — same shape MCP transport returns via tools/call.
     // Handler-emitted events (delta, tool_call, …) have already streamed
     // through ctx.emit; this is the terminal event consumers wait for.
-    sink.event('done', r.result?.content ?? []);
+    sink.event('done', [...(r.result?.content ?? []), ...addedContent]);
   }
   sink.close();
 }
